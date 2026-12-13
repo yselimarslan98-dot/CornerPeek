@@ -137,6 +137,12 @@ static class Native
     }
 }
 
+static class L
+{
+    public static bool En;
+    public static string T(string tr, string en) { return En ? en : tr; }
+}
+
 static class Ui
 {
     public static readonly Color Back = Color.FromArgb(22, 22, 27);
@@ -225,7 +231,7 @@ class Settings
 {
     public int Width = 480, Height = 272, Corner = 3, Opacity = 100;
     public bool Always, Lock = true;
-    public string LastTitle = "";
+    public string LastTitle = "", Lang = "";
     // Pencere basligina gore hatirlanan bolgeler.
     public readonly Dictionary<string, RectangleF> Regions = new Dictionary<string, RectangleF>();
 
@@ -255,6 +261,7 @@ class Settings
             else if (key == "always") s.Always = n == 1;
             else if (key == "lock") s.Lock = n == 1;
             else if (key == "last") s.LastTitle = v;
+            else if (key == "lang") s.Lang = v;
             else if (key == "region")
             {
                 var p = v.Split(new[] { ';' }, 5);
@@ -278,7 +285,7 @@ class Settings
         var lines = new List<string>
         {
             "width=" + Width, "height=" + Height, "corner=" + Corner, "opacity=" + Opacity,
-            "always=" + (Always ? 1 : 0), "lock=" + (Lock ? 1 : 0), "last=" + LastTitle
+            "always=" + (Always ? 1 : 0), "lock=" + (Lock ? 1 : 0), "last=" + LastTitle, "lang=" + Lang
         };
         foreach (var r in Regions)
             lines.Add(string.Format(c, "region={0};{1};{2};{3};{4}", r.Value.X, r.Value.Y, r.Value.Width, r.Value.Height, r.Key));
@@ -311,7 +318,7 @@ class RegionPicker : Form
         Cursor = Cursors.Cross;
         KeyPreview = true;
         DoubleBuffered = true;
-        Text = "CornerPeek bölge";
+        Text = "CornerPeek region";
     }
 
     // Vazgecilirse false. Surukleme yapmadan tiklanirsa tum pencere secilir.
@@ -351,7 +358,7 @@ class RegionPicker : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
-        TextRenderer.DrawText(e.Graphics, "Göstermek istediğin alanı sürükle  ·  Tek tık: tüm pencere  ·  Esc: vazgeç",
+        TextRenderer.DrawText(e.Graphics, L.T("Göstermek istediğin alanı sürükle  ·  Tek tık: tüm pencere  ·  Esc: vazgeç", "Drag the area to show  ·  Click: whole window  ·  Esc: cancel"),
             new Font("Segoe UI", 12f), new Rectangle(0, Ui.S(12), Width, Ui.S(30)), Color.White, TextFormatFlags.HorizontalCenter);
         if (!selecting) return;
         using (var b = new SolidBrush(Ui.Accent)) e.Graphics.FillRectangle(b, Selection);
@@ -403,6 +410,7 @@ class PipWindow : Form
 
     readonly MainWindow main;
     readonly Panel bar = new Panel();
+    readonly Button go, crop, gear;
     IntPtr thumb = IntPtr.Zero;
     Point dragOffset, grabbed;
     Rectangle grabbedPicture;
@@ -419,16 +427,24 @@ class PipWindow : Form
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
         BackColor = Ui.Accent;
-        Text = "CornerPeek küçük pencere";
+        Text = "CornerPeek preview";
 
         bar.BackColor = Ui.Back;
         bar.Visible = false;
-        var go = Ui.Button("↩ Git", 2, 2, 58, 26, delegate { GoToSource(); });
-        var crop = Ui.Button("Bölge", 62, 2, 56, 26, delegate { main.PickRegion(this); });
-        var gear = Ui.Button("Ayar", 120, 2, 48, 26, delegate { main.Reveal(); });
-        var close = Ui.Button("✕", 170, 2, 30, 26, delegate { main.Remove(this); });
+        go = Ui.Button("", 2, 2, 58, 26, delegate { GoToSource(); });
+        crop = Ui.Button("", 62, 2, 56, 26, delegate { main.PickRegion(this); });
+        gear = Ui.Button("", 120, 2, 64, 26, delegate { main.Reveal(); });
+        var close = Ui.Button("✕", 186, 2, 30, 26, delegate { main.Remove(this); });
         bar.Controls.AddRange(new Control[] { go, crop, gear, close });
+        ApplyTexts();
         Controls.Add(bar);
+    }
+
+    public void ApplyTexts()
+    {
+        go.Text = L.T("↩ Git", "↩ Go");
+        crop.Text = L.T("Bölge", "Crop");
+        gear.Text = L.T("Ayarlar", "Options");
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -637,17 +653,19 @@ class MainWindow : Form
     readonly ListBox list = new ListBox();
     readonly Slider size = new Slider(240, 1600);
     readonly Slider opacity = new Slider(30, 100);
-    readonly Label sizeLabel, opacityLabel, status;
-    readonly Button start, region, closeAll, modeAuto, modeAlways, lockRatio;
+    readonly Label sizeLabel, opacityLabel, status, listCaption, previewCaption, cornerCaption;
+    readonly Button start, region, closeAll, modeAuto, modeAlways, lockRatio, refresh, language;
+    ToolStripItem menuOpen, menuCloseAll, menuQuit;
     readonly Button[] corners = new Button[4];
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly NotifyIcon tray = new NotifyIcon();
     Rectangle preview;
     IntPtr previewSource = IntPtr.Zero, previewThumb = IntPtr.Zero;
-    bool quitting, hinted, picking;
+    bool quitting, hinted, picking, hotkeyOk;
 
     public MainWindow(string[] titles)
     {
+        L.En = Config.Lang == "" ? CultureInfo.CurrentUICulture.TwoLetterISOLanguageName != "tr" : Config.Lang == "en";
         Text = "CornerPeek";
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Ui.Back;
@@ -657,7 +675,8 @@ class MainWindow : Form
         Font = new Font("Segoe UI", 9.5f);
         ClientSize = new Size(Ui.S(780), Ui.S(500));
 
-        Add(Caption("Açık pencereler", 16, 14, 200));
+        listCaption = Caption("", 16, 14, 200);
+        Add(listCaption);
         list.SetBounds(Ui.S(16), Ui.S(42), Ui.S(268), Ui.S(400));
         list.BackColor = Ui.Card;
         list.BorderStyle = BorderStyle.None;
@@ -668,12 +687,16 @@ class MainWindow : Form
         list.SelectedIndexChanged += delegate { SelectionChanged(); };
         list.DoubleClick += delegate { Toggle(Selected()); };
         Add(list);
-        Add(Ui.Button("⟳ Yenile", 16, 450, 130, 34, delegate { RefreshList(); }));
-        closeAll = Ui.Button("Hepsini kapat", 154, 450, 130, 34, delegate { RemoveAll(); });
+        refresh = Ui.Button("", 16, 450, 130, 34, delegate { RefreshList(); });
+        Add(refresh);
+        closeAll = Ui.Button("", 154, 450, 130, 34, delegate { RemoveAll(); });
         Add(closeAll);
 
         preview = new Rectangle(Ui.S(304), Ui.S(42), Ui.S(460), Ui.S(230));
-        Add(Caption("Önizleme", 304, 14, 200));
+        previewCaption = Caption("", 304, 14, 200);
+        Add(previewCaption);
+        language = Ui.Button("", 680, 10, 84, 26, delegate { SwitchLanguage(); });
+        Add(language);
 
         sizeLabel = Caption("", 304, 286, 130);
         Add(sizeLabel);
@@ -689,7 +712,8 @@ class MainWindow : Form
         opacity.Changed += delegate { Config.Opacity = opacity.Value; Sync(); };
         Add(opacity);
 
-        Add(Caption("Köşe", 304, 364, 60));
+        cornerCaption = Caption("", 304, 364, 120);
+        Add(cornerCaption);
         string[] arrows = { "↖", "↗", "↙", "↘" };
         for (int i = 0; i < 4; i++)
         {
@@ -698,17 +722,17 @@ class MainWindow : Form
             Add(corners[i]);
         }
 
-        modeAuto = Ui.Button("Pencereden çıkınca", 540, 354, 224, 28, delegate { Config.Always = false; Sync(); });
-        modeAlways = Ui.Button("Hep göster", 540, 386, 224, 28, delegate { Config.Always = true; Sync(); });
+        modeAuto = Ui.Button("", 540, 354, 224, 28, delegate { Config.Always = false; Sync(); });
+        modeAlways = Ui.Button("", 540, 386, 224, 28, delegate { Config.Always = true; Sync(); });
         Add(modeAuto);
         Add(modeAlways);
-        lockRatio = Ui.Button("Oranı koru", 304, 386, 116, 28, delegate { ToggleLock(); });
+        lockRatio = Ui.Button("", 304, 386, 116, 28, delegate { ToggleLock(); });
         Add(lockRatio);
 
         start = Ui.Button("", 304, 430, 296, 40, delegate { Toggle(Selected()); });
         start.Font = new Font("Segoe UI Semibold", 11f);
         Add(start);
-        region = Ui.Button("⛶ Bölge seç", 608, 430, 156, 40, delegate { PickSelected(); });
+        region = Ui.Button("", 608, 430, 156, 40, delegate { PickSelected(); });
         Add(region);
         status = Caption("", 304, 474, 460);
         status.ForeColor = Ui.Dim;
@@ -725,13 +749,14 @@ class MainWindow : Form
                 c.Anchor = AnchorStyles.Bottom | AnchorStyles.Left
                     | (c == size || c == opacity || c == start || c == status ? AnchorStyles.Right : AnchorStyles.None);
         }
+        language.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         MinimumSize = Size;
         Icon = AppIcon();
 
         var menu = new ContextMenuStrip();
-        menu.Items.Add("Aç", null, delegate { Reveal(); });
-        menu.Items.Add("Küçük pencereleri kapat", null, delegate { RemoveAll(); });
-        menu.Items.Add("Çıkış", null, delegate { quitting = true; Close(); });
+        menuOpen = menu.Items.Add("", null, delegate { Reveal(); });
+        menuCloseAll = menu.Items.Add("", null, delegate { RemoveAll(); });
+        menuQuit = menu.Items.Add("", null, delegate { quitting = true; Close(); });
         tray.Icon = Icon;
         tray.Text = "CornerPeek";
         tray.ContextMenuStrip = menu;
@@ -741,10 +766,8 @@ class MainWindow : Form
         CreateHandle();
         Ui.DarkTitle(Handle);
         Native.SetWindowTheme(list.Handle, "DarkMode_Explorer", null);
-        bool hotkey = Native.RegisterHotKey(Handle, 1, 0x0001 | 0x0002, (int)Keys.P);
-        status.Text = hotkey
-            ? "Kısayol: Ctrl+Alt+P öndeki pencereyi açar/kapatır. Kapatınca tepside kalır."
-            : "Ctrl+Alt+P başka programda kullanılıyor; pencereyi listeden seç.";
+        hotkeyOk = Native.RegisterHotKey(Handle, 1, 0x0001 | 0x0002, (int)Keys.P);
+        ApplyTexts();
         timer.Interval = 150;
         timer.Tick += delegate { Tick(); };
         timer.Start();
@@ -757,6 +780,40 @@ class MainWindow : Form
     }
 
     void Add(Control c) { Controls.Add(c); }
+
+    void ApplyTexts()
+    {
+        listCaption.Text = L.T("Açık pencereler", "Open windows");
+        previewCaption.Text = L.T("Önizleme", "Preview");
+        cornerCaption.Text = L.T("Köşe", "Corner");
+        refresh.Text = L.T("⟳ Yenile", "⟳ Refresh");
+        closeAll.Text = L.T("Hepsini kapat", "Close all");
+        modeAuto.Text = L.T("Pencereden çıkınca", "When I leave it");
+        modeAlways.Text = L.T("Hep göster", "Always show");
+        lockRatio.Text = L.T("Oranı koru", "Keep ratio");
+        region.Text = L.T("⛶ Bölge seç", "⛶ Select region");
+        language.Text = L.T("English", "Türkçe");
+        status.Text = hotkeyOk
+            ? L.T("Kısayol: Ctrl+Alt+P öndeki pencereyi açar/kapatır. Kapatınca tepside kalır.",
+                  "Shortcut: Ctrl+Alt+P toggles the foreground window. Closing keeps it in the tray.")
+            : L.T("Ctrl+Alt+P başka programda kullanılıyor; pencereyi listeden seç.",
+                  "Ctrl+Alt+P is used by another program; pick windows from the list.");
+        menuOpen.Text = L.T("Aç", "Open");
+        menuCloseAll.Text = L.T("Küçük pencereleri kapat", "Close all previews");
+        menuQuit.Text = L.T("Çıkış", "Quit");
+        foreach (var p in pips) p.ApplyTexts();
+        Sync();
+        Invalidate();
+    }
+
+    void SwitchLanguage()
+    {
+        L.En = !L.En;
+        Config.Lang = L.En ? "en" : "tr";
+        Config.Save();
+        ApplyTexts();
+        RefreshList();
+    }
 
     static Label Caption(string text, int x, int y, int w)
     {
@@ -804,10 +861,10 @@ class MainWindow : Form
         catch (ArgumentException) { }
         catch (InvalidOperationException) { }
         Native.RECT r;
-        if (Native.IsIconic(h)) name += " · simge durumunda";
+        if (Native.IsIconic(h)) name += L.T(" · simge durumunda", " · minimized");
         else if (Native.GetClientRect(h, out r)) name += " · " + r.Right + "×" + r.Bottom;
         var pip = Find(h);
-        if (pip != null) name += pip.Crop == Native.Whole ? " · açık" : " · açık (bölge)";
+        if (pip != null) name += pip.Crop == Native.Whole ? L.T(" · açık", " · open") : L.T(" · açık (bölge)", " · open (region)");
         return name;
     }
 
@@ -882,7 +939,7 @@ class MainWindow : Form
         base.OnPaint(e);
         using (var b = new SolidBrush(Ui.Card)) e.Graphics.FillRectangle(b, preview);
         if (previewThumb == IntPtr.Zero)
-            TextRenderer.DrawText(e.Graphics, "Soldan bir pencere seç", Font, preview, Ui.Dim,
+            TextRenderer.DrawText(e.Graphics, L.T("Soldan bir pencere seç", "Pick a window on the left"), Font, preview, Ui.Dim,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
 
@@ -1040,13 +1097,13 @@ class MainWindow : Form
         var pip = Find(Selected());
         bool keep = pip != null ? pip.Lock : Config.Lock;
         int w = pip != null ? pip.PipWidth : Config.Width, h = pip != null ? pip.PipHeight : Config.Height;
-        sizeLabel.Text = "Boyut: " + w + (keep ? "" : "×" + h);
-        opacityLabel.Text = "Görünürlük: %" + Config.Opacity;
+        sizeLabel.Text = L.T("Boyut: ", "Size: ") + w + (keep ? "" : "×" + h);
+        opacityLabel.Text = L.En ? "Opacity: " + Config.Opacity + "%" : "Görünürlük: %" + Config.Opacity;
         for (int i = 0; i < 4; i++) Ui.Paint(corners[i], Config.Corner == i);
         Ui.Paint(lockRatio, keep);
         Ui.Paint(modeAuto, !Config.Always);
         Ui.Paint(modeAlways, Config.Always);
-        start.Text = pip != null ? "■  Bu pencereyi kapat" : "▶  Küçük pencere aç";
+        start.Text = pip != null ? L.T("■  Bu pencereyi kapat", "■  Close this preview") : L.T("▶  Küçük pencere aç", "▶  Open preview");
         start.Enabled = region.Enabled = Selected() != IntPtr.Zero;
         closeAll.Enabled = pips.Count > 0;
         Ui.Paint(start, start.Enabled);
@@ -1084,7 +1141,7 @@ class MainWindow : Form
             {
                 bool open = Find(fg) != null;
                 Toggle(fg);
-                tray.ShowBalloonTip(2000, "CornerPeek", open ? "Küçük pencere kapatıldı." : "Pencere eklendi.", ToolTipIcon.Info);
+                tray.ShowBalloonTip(2000, "CornerPeek", open ? L.T("Küçük pencere kapatıldı.", "Preview closed.") : L.T("Pencere eklendi.", "Preview added."), ToolTipIcon.Info);
             }
             return;
         }
@@ -1098,7 +1155,7 @@ class MainWindow : Form
         {
             e.Cancel = true;
             Hide();
-            if (!hinted) tray.ShowBalloonTip(3000, "CornerPeek", "Tepside çalışıyor. Çıkmak için simgeye sağ tıkla.", ToolTipIcon.Info);
+            if (!hinted) tray.ShowBalloonTip(3000, "CornerPeek", L.T("Tepside çalışıyor. Çıkmak için simgeye sağ tıkla.", "Still running in the tray. Right-click the icon to quit."), ToolTipIcon.Info);
             hinted = true;
             return;
         }
