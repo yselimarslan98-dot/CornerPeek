@@ -40,6 +40,25 @@ static class Native
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref Point p);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern IntPtr ChildWindowFromPointEx(IntPtr h, Point p, uint flags);
+    [DllImport("user32.dll")] public static extern int MapWindowPoints(IntPtr from, IntPtr to, ref Point p, int count);
+
+    // Istemci noktasindaki en icteki gorunur alt pencereyi bulur; p o pencerenin koordinatlarina cevrilir.
+    public static IntPtr Deepest(IntPtr top, ref Point p)
+    {
+        IntPtr cur = top;
+        for (int depth = 0; depth < 32; depth++)
+        {
+            IntPtr child = ChildWindowFromPointEx(cur, p, 0x1 | 0x4); // SKIPINVISIBLE, SKIPTRANSPARENT
+            if (child == IntPtr.Zero || child == cur) break;
+            MapWindowPoints(cur, child, ref p, 1);
+            cur = child;
+        }
+        return cur;
+    }
+
+    public static IntPtr Pack(int x, int y) { return (IntPtr)((y << 16) | (x & 0xFFFF)); }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int max);
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -66,6 +85,15 @@ static class Native
     // fill=false: orani koruyup sigdirir. fill=true: dikdortgeni doldurur, tasan kismi ortadan kirpar.
     public static void Draw(IntPtr thumb, IntPtr source, Rectangle box, RectangleF region, bool fill)
     {
+        Rectangle d, s;
+        Draw(thumb, source, box, region, fill, out d, out s);
+    }
+
+    // shownDest: cizilen alan (hedef formda), shownSrc: gosterilen kaynak alani (kaynak istemci pikselleri).
+    public static void Draw(IntPtr thumb, IntPtr source, Rectangle box, RectangleF region, bool fill,
+        out Rectangle shownDest, out Rectangle shownSrc)
+    {
+        shownDest = shownSrc = Rectangle.Empty;
         if (thumb == IntPtr.Zero) return;
         var p = new ThumbProps();
         p.Flags = 0x1 | 0x4 | 0x8 | 0x10;
@@ -89,6 +117,8 @@ static class Native
             else dest = Fit(box, (double)src.Width / src.Height);
             p.Flags |= 0x2;
             p.Source = new RECT { Left = src.Left, Top = src.Top, Right = src.Right, Bottom = src.Bottom };
+            shownSrc = src;
+            shownDest = dest;
         }
         p.Dest = new RECT { Left = dest.Left, Top = dest.Top, Right = dest.Right, Bottom = dest.Bottom };
         DwmUpdateThumbnailProperties(thumb, ref p);
@@ -230,7 +260,7 @@ class Slider : Control
 class Settings
 {
     public int Width = 480, Height = 272, Corner = 3, Opacity = 100;
-    public bool Always, Lock = true;
+    public bool Always, Lock = true, Interact;
     public string LastTitle = "", Lang = "";
     // Pencere basligina gore hatirlanan bolgeler.
     public readonly Dictionary<string, RectangleF> Regions = new Dictionary<string, RectangleF>();
@@ -262,6 +292,7 @@ class Settings
             else if (key == "lock") s.Lock = n == 1;
             else if (key == "last") s.LastTitle = v;
             else if (key == "lang") s.Lang = v;
+            else if (key == "interact") s.Interact = n == 1;
             else if (key == "region")
             {
                 var p = v.Split(new[] { ';' }, 5);
@@ -285,7 +316,7 @@ class Settings
         var lines = new List<string>
         {
             "width=" + Width, "height=" + Height, "corner=" + Corner, "opacity=" + Opacity,
-            "always=" + (Always ? 1 : 0), "lock=" + (Lock ? 1 : 0), "last=" + LastTitle, "lang=" + Lang
+            "always=" + (Always ? 1 : 0), "lock=" + (Lock ? 1 : 0), "last=" + LastTitle, "lang=" + Lang, "interact=" + (Interact ? 1 : 0)
         };
         foreach (var r in Regions)
             lines.Add(string.Format(c, "region={0};{1};{2};{3};{4}", r.Value.X, r.Value.Y, r.Value.Width, r.Value.Height, r.Key));
@@ -414,6 +445,8 @@ class PipWindow : Form
     IntPtr thumb = IntPtr.Zero;
     Point dragOffset, grabbed;
     Rectangle grabbedPicture;
+    Rectangle shownDest, shownSrc;
+    IntPtr target = IntPtr.Zero; // basili tusun gittigi alt pencere
     int edges;
     bool dragging, resizing, moved, barShown;
 
@@ -438,6 +471,15 @@ class PipWindow : Form
         bar.Controls.AddRange(new Control[] { go, crop, gear, close });
         ApplyTexts();
         Controls.Add(bar);
+        // Tiklama iletilirken pencere ust cubuktan tasinir.
+        bar.MouseDown += delegate(object o, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            StartDrag(new Point(e.X + bar.Left, e.Y + bar.Top));
+        };
+        bar.MouseMove += delegate { if (dragging) DragTo(Cursor.Position); };
+        bar.MouseUp += delegate { dragging = false; };
+        bar.Cursor = Cursors.SizeAll;
     }
 
     public void ApplyTexts()
@@ -510,11 +552,14 @@ class PipWindow : Form
         bar.Visible = barShown;
         double op = main.Config.Opacity / 100.0;
         if (Math.Abs(Opacity - op) > 0.001) Opacity = op;
-        Native.Draw(thumb, Source, new Rectangle(b, barH + b, Picture.Width - 2 * b, Picture.Height - 2 * b), Crop, !Lock);
+        Native.Draw(thumb, Source, new Rectangle(b, barH + b, Picture.Width - 2 * b, Picture.Height - 2 * b), Crop, !Lock,
+            out shownDest, out shownSrc);
     }
 
     public void Tick(bool show)
     {
+        // Bazi programlar tiklaninca kendini one alir; fare ustundeyken kucuk pencere kaybolmasin.
+        if (!show && Interactive && Visible && Bounds.Contains(Cursor.Position)) show = true;
         if (!show) { if (Visible && !dragging && !resizing) Hide(); return; }
         if (!dragging && !resizing) barShown = Visible && Bounds.Contains(Cursor.Position);
         Arrange();
@@ -578,22 +623,97 @@ class PipWindow : Form
         return Cursors.Hand;
     }
 
-    protected override void OnMouseDown(MouseEventArgs e)
+    bool Interactive { get { return main.Config.Interact; } }
+
+    // Kucuk penceredeki noktayi kaynak pencerenin istemci koordinatina cevirir.
+    bool ToSource(Point p, bool clamp, out Point result)
     {
-        if (e.Button != MouseButtons.Left) return;
-        edges = EdgesAt(e.Location);
+        result = Point.Empty;
+        if (shownDest.Width < 1 || shownDest.Height < 1) return false;
+        if (!shownDest.Contains(p))
+        {
+            if (!clamp) return false;
+            p.X = Math.Max(shownDest.Left, Math.Min(shownDest.Right - 1, p.X));
+            p.Y = Math.Max(shownDest.Top, Math.Min(shownDest.Bottom - 1, p.Y));
+        }
+        result = new Point(
+            shownSrc.X + (int)((long)(p.X - shownDest.X) * shownSrc.Width / shownDest.Width),
+            shownSrc.Y + (int)((long)(p.Y - shownDest.Y) * shownSrc.Height / shownDest.Height));
+        return true;
+    }
+
+    static int Keys(MouseButtons b)
+    {
+        int k = 0;
+        if ((b & MouseButtons.Left) != 0) k |= 0x1;
+        if ((b & MouseButtons.Right) != 0) k |= 0x2;
+        if ((b & MouseButtons.Middle) != 0) k |= 0x10;
+        if ((ModifierKeys & System.Windows.Forms.Keys.Shift) != 0) k |= 0x4;
+        if ((ModifierKeys & System.Windows.Forms.Keys.Control) != 0) k |= 0x8;
+        return k;
+    }
+
+    static int ButtonMessage(MouseButtons b) // tusa basma mesaji; birakma +1, cift tik +2
+    {
+        if (b == MouseButtons.Right) return 0x204;
+        if (b == MouseButtons.Middle) return 0x207;
+        return b == MouseButtons.Left ? 0x201 : 0;
+    }
+
+    // Mesaji kaynak penceredeki dogru alt pencereye gonderir. Pencere one gelmez.
+    bool Forward(int msg, Point p, int keys)
+    {
+        Point q;
+        if (!ToSource(p, target != IntPtr.Zero, out q)) return false;
+        IntPtr to = target;
+        if (to == IntPtr.Zero) to = Native.Deepest(Source, ref q);
+        else Native.MapWindowPoints(Source, to, ref q, 1);
+        if (msg == 0x201 || msg == 0x204 || msg == 0x207) target = to;
+        Native.PostMessage(to, msg, (IntPtr)keys, Native.Pack(q.X, q.Y));
+        return true;
+    }
+
+    void StartDrag(Point formPoint)
+    {
         moved = false;
         grabbed = Cursor.Position;
+        dragging = true;
+        dragOffset = formPoint;
+    }
+
+    void DragTo(Point at)
+    {
+        // Kucuk titremeler tiklama sayilsin.
+        if (!moved && Math.Abs(at.X - grabbed.X) < Ui.S(5) && Math.Abs(at.Y - grabbed.Y) < Ui.S(5)) return;
+        moved = true;
+        var p = new Point(at.X - dragOffset.X, at.Y - dragOffset.Y);
+        var area = Screen.FromPoint(at).WorkingArea;
+        int snap = Ui.S(24);
+        if (Math.Abs(p.X - area.Left) < snap) p.X = area.Left;
+        if (Math.Abs(area.Right - p.X - Width) < snap) p.X = area.Right - Width;
+        if (Math.Abs(area.Bottom - p.Y - Height) < snap) p.Y = area.Bottom - Height;
+        Location = p;
+        Picture.Location = new Point(p.X, p.Y + Height - Picture.Height);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        int found = EdgesAt(e.Location);
+        if (Interactive && found == 0 && !dragging && !resizing)
+        {
+            int msg = ButtonMessage(e.Button);
+            if (msg != 0 && Forward(e.Clicks == 2 ? msg + 2 : msg, e.Location, Keys(MouseButtons))) return;
+        }
+        if (e.Button != MouseButtons.Left) return;
+        edges = found;
         if (edges != 0)
         {
+            moved = false;
+            grabbed = Cursor.Position;
             resizing = true;
             grabbedPicture = Picture;
         }
-        else
-        {
-            dragging = true;
-            dragOffset = e.Location;
-        }
+        else StartDrag(e.Location);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -608,22 +728,26 @@ class PipWindow : Form
             Arrange();
             return;
         }
-        if (!dragging) { Cursor = CursorFor(EdgesAt(e.Location)); return; }
-        // Kucuk titremeler tiklama sayilsin.
-        if (!moved && Math.Abs(at.X - grabbed.X) < Ui.S(5) && Math.Abs(at.Y - grabbed.Y) < Ui.S(5)) return;
-        moved = true;
-        var p = new Point(at.X - dragOffset.X, at.Y - dragOffset.Y);
-        var area = Screen.FromPoint(at).WorkingArea;
-        int snap = Ui.S(24);
-        if (Math.Abs(p.X - area.Left) < snap) p.X = area.Left;
-        if (Math.Abs(area.Right - p.X - Width) < snap) p.X = area.Right - Width;
-        if (Math.Abs(area.Bottom - p.Y - Height) < snap) p.Y = area.Bottom - Height;
-        Location = p;
-        Picture.Location = new Point(p.X, p.Y + Height - Picture.Height);
+        if (dragging) { DragTo(at); return; }
+        int found = EdgesAt(e.Location);
+        if (Interactive && found == 0 && (target != IntPtr.Zero || shownDest.Contains(e.Location)))
+        {
+            Cursor = Cursors.Default;
+            Forward(0x200, e.Location, Keys(MouseButtons));
+            return;
+        }
+        Cursor = CursorFor(found);
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
+        if (target != IntPtr.Zero)
+        {
+            int msg = ButtonMessage(e.Button);
+            if (msg != 0) Forward(msg + 1, e.Location, Keys(MouseButtons));
+            if (MouseButtons == MouseButtons.None) target = IntPtr.Zero;
+            return;
+        }
         if (e.Button != MouseButtons.Left) return;
         bool click = dragging && !moved;
         dragging = false;
@@ -633,6 +757,19 @@ class PipWindow : Form
 
     protected override void OnMouseWheel(MouseEventArgs e)
     {
+        // Ctrl+tekerlek her zaman boyutlandirir.
+        if (Interactive && (ModifierKeys & System.Windows.Forms.Keys.Control) == 0)
+        {
+            Point q;
+            if (ToSource(e.Location, false, out q))
+            {
+                var screen = q;
+                Native.ClientToScreen(Source, ref screen);
+                IntPtr to = Native.Deepest(Source, ref q);
+                Native.PostMessage(to, 0x20A, (IntPtr)((e.Delta << 16) | (Keys(MouseButtons) & 0xFFFF)), Native.Pack(screen.X, screen.Y));
+                return;
+            }
+        }
         main.SetWidth(this, PipWidth + (e.Delta > 0 ? 40 : -40));
     }
 }
@@ -654,7 +791,7 @@ class MainWindow : Form
     readonly Slider size = new Slider(240, 1600);
     readonly Slider opacity = new Slider(30, 100);
     readonly Label sizeLabel, opacityLabel, status, listCaption, previewCaption, cornerCaption;
-    readonly Button start, region, closeAll, modeAuto, modeAlways, lockRatio, refresh, language;
+    readonly Button start, region, closeAll, modeAuto, modeAlways, lockRatio, refresh, language, interact;
     ToolStripItem menuOpen, menuCloseAll, menuQuit;
     readonly Button[] corners = new Button[4];
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
@@ -673,7 +810,7 @@ class MainWindow : Form
         AutoScaleMode = AutoScaleMode.None;
         DoubleBuffered = true;
         Font = new Font("Segoe UI", 9.5f);
-        ClientSize = new Size(Ui.S(780), Ui.S(500));
+        ClientSize = new Size(Ui.S(780), Ui.S(536));
 
         listCaption = Caption("", 16, 14, 200);
         Add(listCaption);
@@ -729,12 +866,14 @@ class MainWindow : Form
         lockRatio = Ui.Button("", 304, 386, 116, 28, delegate { ToggleLock(); });
         Add(lockRatio);
 
-        start = Ui.Button("", 304, 430, 296, 40, delegate { Toggle(Selected()); });
+        interact = Ui.Button("", 304, 428, 460, 30, delegate { ToggleInteract(); });
+        Add(interact);
+        start = Ui.Button("", 304, 466, 296, 40, delegate { Toggle(Selected()); });
         start.Font = new Font("Segoe UI Semibold", 11f);
         Add(start);
-        region = Ui.Button("", 608, 430, 156, 40, delegate { PickSelected(); });
+        region = Ui.Button("", 608, 466, 156, 40, delegate { PickSelected(); });
         Add(region);
-        status = Caption("", 304, 474, 460);
+        status = Caption("", 304, 510, 460);
         status.ForeColor = Ui.Dim;
         status.Font = new Font("Segoe UI", 8.5f);
         status.TextAlign = ContentAlignment.TopCenter;
@@ -747,7 +886,7 @@ class MainWindow : Form
             else if (c == region) c.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             else if (c.Top > Ui.S(100))
                 c.Anchor = AnchorStyles.Bottom | AnchorStyles.Left
-                    | (c == size || c == opacity || c == start || c == status ? AnchorStyles.Right : AnchorStyles.None);
+                    | (c == size || c == opacity || c == start || c == status || c == interact ? AnchorStyles.Right : AnchorStyles.None);
         }
         language.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         MinimumSize = Size;
@@ -804,6 +943,18 @@ class MainWindow : Form
         foreach (var p in pips) p.ApplyTexts();
         Sync();
         Invalidate();
+    }
+
+    void ToggleInteract()
+    {
+        Config.Interact = !Config.Interact;
+        Config.Save();
+        Sync();
+        if (Config.Interact)
+            tray.ShowBalloonTip(6000, "CornerPeek", L.T(
+                "Küçük pencereye tıklayınca tıklama pencereye iletilir. Taşımak için üst çubuktan tut. Bazı oyunlar iletilen tıklamaları görmez; hile koruması olan oyunlarda kullanmaman önerilir.",
+                "Clicks on a preview now go to its window. Drag the top bar to move it. Some games ignore forwarded clicks; avoid using this with anti-cheat protected games."),
+                ToolTipIcon.Info);
     }
 
     void SwitchLanguage()
@@ -872,7 +1023,7 @@ class MainWindow : Form
     {
         base.OnResize(e);
         if (lockRatio == null || WindowState == FormWindowState.Minimized) return;
-        preview = new Rectangle(Ui.S(304), Ui.S(42), ClientSize.Width - Ui.S(320), ClientSize.Height - Ui.S(270));
+        preview = new Rectangle(Ui.S(304), Ui.S(42), ClientSize.Width - Ui.S(320), ClientSize.Height - Ui.S(306));
         DrawPreview();
         Invalidate();
     }
@@ -1101,6 +1252,10 @@ class MainWindow : Form
         opacityLabel.Text = L.En ? "Opacity: " + Config.Opacity + "%" : "Görünürlük: %" + Config.Opacity;
         for (int i = 0; i < 4; i++) Ui.Paint(corners[i], Config.Corner == i);
         Ui.Paint(lockRatio, keep);
+        Ui.Paint(interact, Config.Interact);
+        interact.Text = Config.Interact
+            ? L.T("✓ Küçük pencereden kullan: açık (tıklamalar pencereye iletilir)", "✓ Use from preview: on (clicks go to the window)")
+            : L.T("Küçük pencereden kullan: kapalı", "Use from preview: off");
         Ui.Paint(modeAuto, !Config.Always);
         Ui.Paint(modeAlways, Config.Always);
         start.Text = pip != null ? L.T("■  Bu pencereyi kapat", "■  Close this preview") : L.T("▶  Küçük pencere aç", "▶  Open preview");
